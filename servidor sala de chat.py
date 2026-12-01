@@ -1,5 +1,6 @@
 """
 Servidor de chat con salas (Fiesta, Juegos, Musica).
+Soporta lista de usuarios conectados (USERS|...) y aviso de escritura (/typing -> TYPING|...).
 """
 import os
 import socket
@@ -7,7 +8,7 @@ import sys
 import threading
 from datetime import datetime
 
-HOST = "192.168.137.1"
+HOST = "192.168.0.111"
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 MAX_MENSAJE = 500
 
@@ -58,12 +59,19 @@ def resumen():
         return " | ".join(f"{s}: {len(u)}" for s, u in salas.items())
 
 
-def enviar_sala(mensaje, sala):
-    """Envía a todos los que están en esa sala (y solo a ellos)."""
+def enviar_sala(mensaje, sala, excluir=None):
+    """Envía a todos los que están en esa sala (opcionalmente excluyendo a un cliente)."""
     with lock:
-        destinos = list(salas[sala])
+        destinos = [c for c in salas[sala] if c is not excluir]
     for c in destinos:
         c.enviar(mensaje)
+
+
+def enviar_usuarios(sala):
+    """Envía la lista actualizada de nombres conectados en esa sala."""
+    with lock:
+        nombres = sorted((c.nombre for c in salas[sala]), key=str.lower)
+    enviar_sala(f"USERS|{','.join(nombres)}", sala)
 
 
 def cambiar_sala(c, nueva):
@@ -82,8 +90,10 @@ def cambiar_sala(c, nueva):
         c.enviar(f"[{hora()}] [SISTEMA] {error}")
         return
     enviar_sala(f"[{hora()}] [SISTEMA] {c.nombre} salió de la sala", anterior)
+    enviar_usuarios(anterior)
     c.enviar(f"SALA|{nueva}")
     enviar_sala(f"[{hora()}] [SISTEMA] {c.nombre} entró en la sala", nueva)
+    enviar_usuarios(nueva)
     log(anterior, f"{GRIS}← {c.nombre} se fue a {nueva}{RESET}")
     log(nueva, f"{GRIS}→ {c.nombre} llegó desde {anterior}   ({resumen()}){RESET}")
 
@@ -97,8 +107,8 @@ def manejar_cliente(sock, direccion):
         # --- primera línea: nombre|sala ---
         nombre, _, sala = archivo.readline().strip().partition("|")
         nombre, sala = nombre.strip(), sala.strip()
-        if not nombre or len(nombre) > 20 or ":" in nombre:
-            c.enviar("ERROR|Nombre inválido (de 1 a 20 caracteres, sin «:» ni «|»)")
+        if not nombre or len(nombre) > 20 or any(ch in nombre for ch in (":", "|", ",")):
+            c.enviar("ERROR|Nombre inválido (de 1 a 20 caracteres, sin «:», «|» ni «,»)")
             return
         if sala not in salas:
             c.enviar("ERROR|Esa sala no existe")
@@ -110,6 +120,7 @@ def manejar_cliente(sock, direccion):
             registrado = True
         c.enviar(f"OK|{sala}")
         enviar_sala(f"[{hora()}] [SISTEMA] {nombre} entró en {sala}", sala)
+        enviar_usuarios(sala)
         log(sala, f"{GRIS}→ {nombre} entró  {direccion[0]}   ({resumen()}){RESET}")
 
         # --- mensajes ---
@@ -119,6 +130,11 @@ def manejar_cliente(sock, direccion):
                 continue
             if mensaje.startswith("/cambiar:"):
                 cambiar_sala(c, mensaje.split(":", 1)[1].strip())
+                continue
+            if mensaje == "/typing":
+                with lock:
+                    sala_actual = c.sala
+                enviar_sala(f"TYPING|{c.nombre}", sala_actual, excluir=c)
                 continue
             mensaje = mensaje[:MAX_MENSAJE]
             with lock:
@@ -136,6 +152,7 @@ def manejar_cliente(sock, direccion):
                 sala = c.sala
                 salas[sala].discard(c)
             enviar_sala(f"[{hora()}] [SISTEMA] {c.nombre} salió del chat", sala)
+            enviar_usuarios(sala)
             log(sala, f"{GRIS}← {c.nombre} salió del chat   ({resumen()}){RESET}")
         try:
             sock.close()
